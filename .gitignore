@@ -1,0 +1,65 @@
+# Terraform
+.terraform/
+.terraform.lock.hcl
+*.tfstate
+*.tfstate.backup
+*.tfstate.*.backup
+tfplan
+*.tfplan
+crash.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+
+# Secrets and credentials
+*.pem
+*.key
+*.p12
+*.pfx
+*.cer
+*.crt
+.env
+.env.*
+*.env
+secrets.tf
+terraform.tfvars
+!terraform.tfvars.example
+*.auto.tfvars
+
+# Azure credentials
+.azure/
+azure_credentials.json
+
+# OS
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Editor
+.vscode/settings.json
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs
+*.log
+logs/
+
+# Node (if any frontend tooling)
+node_modules/
+npm-debug.log*
+
+# Build artifacts
+dist/
+build/
+bin/
+obj/
+
+# Azure DevOps
+.agent/

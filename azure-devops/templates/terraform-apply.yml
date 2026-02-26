@@ -1,0 +1,79 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Reusable Template: Terraform Apply
+# Applies the plan artifact produced by terraform-plan.yml
+# ─────────────────────────────────────────────────────────────────────────────
+
+parameters:
+  - name: environment
+    type: string
+  - name: tfStateKey
+    type: string
+  - name: armClientId
+    type: string
+  - name: armClientSecret
+    type: string
+  - name: armSubscriptionId
+    type: string
+  - name: armTenantId
+    type: string
+  - name: tfStateStorageAccount
+    type: string
+  - name: tfStateResourceGroup
+    type: string
+  - name: tfExtraVars
+    type: string
+    default: ""
+
+jobs:
+  - deployment: TerraformApply_${{ parameters.environment }}
+    displayName: "Terraform Apply — ${{ parameters.environment }}"
+    environment: ${{ parameters.environment }}
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - task: TerraformInstaller@1
+              displayName: "Install Terraform"
+              inputs:
+                terraformVersion: "1.7.5"
+
+            - task: DownloadBuildArtifacts@1
+              displayName: "Download Terraform plan artifact"
+              inputs:
+                buildType: current
+                artifactName: "tfplan-${{ parameters.environment }}"
+                downloadPath: "$(System.DefaultWorkingDirectory)/terraform"
+
+            - script: |
+                set -e
+                cd terraform
+                export ARM_CLIENT_ID="${{ parameters.armClientId }}"
+                export ARM_CLIENT_SECRET="${{ parameters.armClientSecret }}"
+                export ARM_SUBSCRIPTION_ID="${{ parameters.armSubscriptionId }}"
+                export ARM_TENANT_ID="${{ parameters.armTenantId }}"
+
+                echo "=== Terraform Init — ${{ parameters.environment }} ==="
+                terraform init \
+                  -backend-config="resource_group_name=${{ parameters.tfStateResourceGroup }}" \
+                  -backend-config="storage_account_name=${{ parameters.tfStateStorageAccount }}" \
+                  -backend-config="container_name=tfstate" \
+                  -backend-config="key=${{ parameters.tfStateKey }}" \
+                  -reconfigure
+
+                echo "=== Terraform Apply — ${{ parameters.environment }} ==="
+                # Apply the pre-approved plan artifact — no additional confirmation
+                terraform apply -auto-approve "tfplan-${{ parameters.environment }}"
+
+                echo "✅ Terraform apply completed for ${{ parameters.environment }}"
+
+                echo "=== Terraform Outputs ==="
+                terraform output -json > terraform-outputs-${{ parameters.environment }}.json
+                cat terraform-outputs-${{ parameters.environment }}.json
+              displayName: "terraform init + apply"
+
+            - task: PublishBuildArtifacts@1
+              displayName: "Publish Terraform outputs"
+              inputs:
+                PathtoPublish: "terraform/terraform-outputs-${{ parameters.environment }}.json"
+                ArtifactName: "tf-outputs-${{ parameters.environment }}"
+              condition: always()

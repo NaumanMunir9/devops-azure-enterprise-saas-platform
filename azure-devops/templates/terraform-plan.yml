@@ -1,0 +1,78 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Reusable Template: Terraform Plan
+# Usage: reference this template from any environment deploy pipeline
+# ─────────────────────────────────────────────────────────────────────────────
+
+parameters:
+  - name: environment
+    type: string
+  - name: tfStateKey
+    type: string
+  - name: armClientId
+    type: string
+  - name: armClientSecret
+    type: string
+  - name: armSubscriptionId
+    type: string
+  - name: armTenantId
+    type: string
+  - name: tfStateStorageAccount
+    type: string
+  - name: tfStateResourceGroup
+    type: string
+  - name: tfExtraVars
+    type: string
+    default: ""
+
+jobs:
+  - job: TerraformPlan_${{ parameters.environment }}
+    displayName: "Terraform Plan — ${{ parameters.environment }}"
+    steps:
+      - task: TerraformInstaller@1
+        displayName: "Install Terraform"
+        inputs:
+          terraformVersion: "1.7.5"
+
+      - script: |
+          set -e
+          cd terraform
+          export ARM_CLIENT_ID="${{ parameters.armClientId }}"
+          export ARM_CLIENT_SECRET="${{ parameters.armClientSecret }}"
+          export ARM_SUBSCRIPTION_ID="${{ parameters.armSubscriptionId }}"
+          export ARM_TENANT_ID="${{ parameters.armTenantId }}"
+
+          echo "=== Terraform Init — ${{ parameters.environment }} ==="
+          terraform init \
+            -backend-config="resource_group_name=${{ parameters.tfStateResourceGroup }}" \
+            -backend-config="storage_account_name=${{ parameters.tfStateStorageAccount }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=${{ parameters.tfStateKey }}" \
+            -reconfigure
+
+          echo "=== Terraform Plan — ${{ parameters.environment }} ==="
+          terraform plan \
+            -var="environment=${{ parameters.environment }}" \
+            -var="location=canadacentral" \
+            ${{ parameters.tfExtraVars }} \
+            -out=tfplan-${{ parameters.environment }} \
+            -detailed-exitcode || PLAN_EXIT=$?
+
+          # Exit code 0 = no changes, 1 = error, 2 = changes present
+          if [ "${PLAN_EXIT:-0}" -eq 1 ]; then
+            echo "❌ Terraform plan encountered an error"
+            exit 1
+          fi
+          if [ "${PLAN_EXIT:-0}" -eq 2 ]; then
+            echo "⚠️  Infrastructure changes detected — review before applying"
+          fi
+          if [ "${PLAN_EXIT:-0}" -eq 0 ]; then
+            echo "✅ No infrastructure changes — environment is up to date"
+          fi
+        displayName: "terraform init + plan"
+
+      - task: PublishBuildArtifacts@1
+        displayName: "Publish Terraform plan artifact"
+        inputs:
+          PathtoPublish: "terraform/tfplan-${{ parameters.environment }}"
+          ArtifactName: "tfplan-${{ parameters.environment }}"
+        condition: always()

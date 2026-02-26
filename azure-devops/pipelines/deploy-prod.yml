@@ -1,0 +1,277 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Deploy Pipeline — Production
+# REQUIRES: manual approval from 2 designated approvers (Engineering Lead + CTO)
+# REQUIRES: main branch — no feature or develop branches reach production
+# Zero-downtime: always deploys to staging slot, smoke tests, then swaps
+# Zero-touch rollback: re-swap slots if smoke tests fail post-swap
+# ─────────────────────────────────────────────────────────────────────────────
+
+trigger: none  # Production deploys are ALWAYS manual
+
+# Triggered via Azure DevOps Release or manually via "Run pipeline" with branch=main
+pr: none
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: saas-platform-shared
+  - group: saas-platform-prod
+  - name: TF_VERSION
+    value: "1.7.5"
+  - name: RESOURCE_GROUP
+    value: "rg-saas-prod"
+  - name: APP_NAME_WEB
+    value: "app-saas-prod-web"
+  - name: APP_NAME_API
+    value: "app-saas-prod-api"
+  - name: APP_NAME_FUNC
+    value: "func-saas-prod"
+
+stages:
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 1: Pre-deployment checks
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: PreDeployChecks
+    displayName: "🔍 Pre-Deployment Checks"
+    jobs:
+      - job: ChecksGate
+        displayName: "Validate build + environment drift"
+        steps:
+          - script: |
+              set -e
+              echo "=== Pre-deployment checklist ==="
+              echo "Branch: $(Build.SourceBranchName)"
+              echo "Build ID: $(Build.BuildId)"
+              echo "Triggered by: $(Build.RequestedFor)"
+
+              # Fail if not main branch
+              if [ "$(Build.SourceBranchName)" != "main" ]; then
+                echo "❌ Production deploys must run from main branch. Got: $(Build.SourceBranchName)"
+                exit 1
+              fi
+              echo "✅ Branch check passed"
+            displayName: "Branch protection check"
+
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: $(TF_VERSION)
+
+          - script: |
+              set -e
+              cd terraform
+              export ARM_CLIENT_ID=$(ARM_CLIENT_ID)
+              export ARM_CLIENT_SECRET=$(ARM_CLIENT_SECRET)
+              export ARM_SUBSCRIPTION_ID=$(ARM_SUBSCRIPTION_ID)
+              export ARM_TENANT_ID=$(ARM_TENANT_ID)
+
+              terraform init \
+                -backend-config="resource_group_name=$(TF_STATE_RESOURCE_GROUP)" \
+                -backend-config="storage_account_name=$(TF_STATE_STORAGE_ACCOUNT)" \
+                -backend-config="key=prod.terraform.tfstate"
+
+              echo "=== Checking for infrastructure drift ==="
+              terraform plan \
+                -var="environment=prod" \
+                -var="location=canadacentral" \
+                -var="alert_email=$(ALERT_EMAIL)" \
+                -detailed-exitcode \
+                -out=tfplan-prod || DRIFT=$?
+
+              if [ "${DRIFT:-0}" -eq "2" ]; then
+                echo "⚠️  Infrastructure drift detected. Review Terraform plan before approving."
+              else
+                echo "✅ No infrastructure drift detected."
+              fi
+            displayName: "Terraform plan (drift detection)"
+
+          - task: PublishBuildArtifacts@1
+            inputs:
+              PathtoPublish: "terraform/tfplan-prod"
+              ArtifactName: "tfplan-prod"
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 2: Manual Approval Gate — Primary Approver
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: ApprovalGate
+    displayName: "🔐 Production Approval Gate (2 sign-offs)"
+    dependsOn: PreDeployChecks
+    jobs:
+      - deployment: ProductionApproval
+        displayName: "Production deployment approval"
+        environment: production   # Azure DevOps environment must have approval checks:
+                                  # Approvers: Engineering Lead, CTO (both required)
+                                  # Timeout: 4 hours
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: |
+                    echo "Production deployment approved by: $(Build.RequestedFor)"
+                    echo "Approval timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                  displayName: "Record approval"
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 3: Terraform Apply — Production
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: TerraformApplyProd
+    displayName: "✅ Terraform Apply — Production"
+    dependsOn: ApprovalGate
+    jobs:
+      - template: ../templates/terraform-apply.yml
+        parameters:
+          environment: prod
+          tfStateKey: prod.terraform.tfstate
+          armClientId: $(ARM_CLIENT_ID)
+          armClientSecret: $(ARM_CLIENT_SECRET)
+          armSubscriptionId: $(ARM_SUBSCRIPTION_ID)
+          armTenantId: $(ARM_TENANT_ID)
+          tfStateStorageAccount: $(TF_STATE_STORAGE_ACCOUNT)
+          tfStateResourceGroup: $(TF_STATE_RESOURCE_GROUP)
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 4: Zero-Downtime App Deployment
+  # Deploy to staging slot → smoke test → swap → verify → done
+  # On failure: auto-reswap to roll back
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: DeployProd
+    displayName: "🚀 Zero-Downtime Deploy — Production"
+    dependsOn: TerraformApplyProd
+    jobs:
+      - deployment: DeployToProd
+        displayName: "Deploy to Production (slot swap)"
+        environment: production
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                # ── Deploy to staging slots ──────────────────────────────
+                - task: AzureWebApp@1
+                  displayName: "Deploy API to staging slot"
+                  inputs:
+                    azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+                    appType: webAppLinux
+                    appName: $(APP_NAME_API)
+                    deployToSlotOrASE: true
+                    resourceGroupName: $(RESOURCE_GROUP)
+                    slotName: staging
+                    package: "$(Pipeline.Workspace)/dotnet-build/api.zip"
+
+                - task: AzureWebApp@1
+                  displayName: "Deploy Web App to staging slot"
+                  inputs:
+                    azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+                    appType: webAppLinux
+                    appName: $(APP_NAME_WEB)
+                    deployToSlotOrASE: true
+                    resourceGroupName: $(RESOURCE_GROUP)
+                    slotName: staging
+                    package: "$(Pipeline.Workspace)/dotnet-build/web.zip"
+
+                - task: AzureFunctionApp@2
+                  displayName: "Deploy Functions to production"
+                  inputs:
+                    azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+                    appType: functionAppLinux
+                    appName: $(APP_NAME_FUNC)
+                    resourceGroupName: $(RESOURCE_GROUP)
+                    package: "$(Pipeline.Workspace)/dotnet-build/functions.zip"
+
+                # ── Smoke test staging slots ─────────────────────────────
+                - script: |
+                    set -e
+                    echo "=== Smoke testing production staging slots ==="
+                    declare -A TESTS=(
+                      ["API"]="https://$(APP_NAME_API)-staging.azurewebsites.net/health"
+                      ["WEB"]="https://$(APP_NAME_WEB)-staging.azurewebsites.net/health"
+                    )
+                    for APP in "${!TESTS[@]}"; do
+                      URL="${TESTS[$APP]}"
+                      echo "Testing $APP: $URL"
+                      for i in {1..15}; do
+                        STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL")
+                        if [ "$STATUS" == "200" ]; then
+                          echo "✅ $APP staging health check passed (attempt $i)"
+                          break
+                        fi
+                        if [ "$i" -eq "15" ]; then
+                          echo "❌ $APP staging health check FAILED after 15 attempts"
+                          exit 1
+                        fi
+                        echo "Attempt $i: HTTP $STATUS — retrying in 10s..."
+                        sleep 10
+                      done
+                    done
+                  displayName: "Smoke test staging slots"
+
+                # ── Swap staging → production ────────────────────────────
+                - task: AzureAppServiceManage@0
+                  displayName: "Swap API staging → production"
+                  inputs:
+                    azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+                    Action: "Swap Slots"
+                    WebAppName: $(APP_NAME_API)
+                    ResourceGroupName: $(RESOURCE_GROUP)
+                    SourceSlot: staging
+                    SwapWithProduction: true
+
+                - task: AzureAppServiceManage@0
+                  displayName: "Swap Web App staging → production"
+                  inputs:
+                    azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+                    Action: "Swap Slots"
+                    WebAppName: $(APP_NAME_WEB)
+                    ResourceGroupName: $(RESOURCE_GROUP)
+                    SourceSlot: staging
+                    SwapWithProduction: true
+
+                # ── Verify production post-swap ──────────────────────────
+                - script: |
+                    set -e
+                    echo "=== Verifying production endpoints post-swap ==="
+                    FAILURES=0
+                    for APP in $(APP_NAME_API) $(APP_NAME_WEB); do
+                      URL="https://${APP}.azurewebsites.net/health"
+                      STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL")
+                      if [ "$STATUS" != "200" ]; then
+                        echo "❌ PRODUCTION health check FAILED for $APP: HTTP $STATUS"
+                        FAILURES=$((FAILURES + 1))
+                      else
+                        echo "✅ Production check passed: $APP"
+                      fi
+                    done
+                    if [ "$FAILURES" -gt "0" ]; then
+                      echo "⚠️  Production health checks failed. Initiating automatic rollback..."
+                      exit 1
+                    fi
+                  displayName: "Verify production post-swap"
+
+            on:
+              failure:
+                steps:
+                  # ── Automatic rollback on failure ────────────────────
+                  - task: AzureAppServiceManage@0
+                    displayName: "🔄 ROLLBACK: Re-swap API production → staging"
+                    inputs:
+                      azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+                      Action: "Swap Slots"
+                      WebAppName: $(APP_NAME_API)
+                      ResourceGroupName: $(RESOURCE_GROUP)
+                      SourceSlot: production
+                      PreserveVnet: true
+
+                  - task: AzureAppServiceManage@0
+                    displayName: "🔄 ROLLBACK: Re-swap Web production → staging"
+                    inputs:
+                      azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+                      Action: "Swap Slots"
+                      WebAppName: $(APP_NAME_WEB)
+                      ResourceGroupName: $(RESOURCE_GROUP)
+                      SourceSlot: production
+                      PreserveVnet: true
+
+                  - script: |
+                      echo "🔄 Rollback completed. Previous version restored to production."
+                      echo "Failed deployment: Build $(Build.BuildId)"
+                      echo "Rollback timestamp: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                    displayName: "Log rollback event"

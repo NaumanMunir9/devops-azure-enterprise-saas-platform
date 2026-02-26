@@ -1,0 +1,192 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Deploy Pipeline — UAT + Demo environments
+# Triggered manually or via pipeline completion gate
+# REQUIRES manual approval before UAT and Demo deployments
+# ─────────────────────────────────────────────────────────────────────────────
+
+trigger: none  # Only triggered manually or by Azure DevOps release gates
+
+# Can also be triggered by the dev pipeline completing successfully
+resources:
+  pipelines:
+    - pipeline: dev-pipeline
+      source: saas-deploy-dev
+      trigger:
+        branches:
+          include:
+            - develop
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: saas-platform-shared
+  - name: TF_VERSION
+    value: "1.7.5"
+
+stages:
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 1: Terraform Plan — UAT
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: TerraformPlanUAT
+    displayName: "📋 Terraform Plan — UAT"
+    variables:
+      - group: saas-platform-uat
+    jobs:
+      - template: ../templates/terraform-plan.yml
+        parameters:
+          environment: uat
+          tfStateKey: uat.terraform.tfstate
+          armClientId: $(ARM_CLIENT_ID)
+          armClientSecret: $(ARM_CLIENT_SECRET)
+          armSubscriptionId: $(ARM_SUBSCRIPTION_ID)
+          armTenantId: $(ARM_TENANT_ID)
+          tfStateStorageAccount: $(TF_STATE_STORAGE_ACCOUNT)
+          tfStateResourceGroup: $(TF_STATE_RESOURCE_GROUP)
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 2: Manual Approval Gate — UAT
+  # Approver: Engineering Lead or QA Lead (configured in Azure DevOps Environments)
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: ApproveUAT
+    displayName: "🔐 Approval Gate — UAT"
+    dependsOn: TerraformPlanUAT
+    jobs:
+      - deployment: ApprovalGate
+        displayName: "Awaiting UAT deployment approval"
+        environment: uat      # Environment must have approval check configured in Azure DevOps
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: echo "UAT deployment approved. Proceeding."
+                  displayName: "Approval confirmed"
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 3: Terraform Apply + App Deploy — UAT
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: DeployUAT
+    displayName: "🚀 Deploy — UAT"
+    dependsOn: ApproveUAT
+    variables:
+      - group: saas-platform-uat
+    jobs:
+      - template: ../templates/terraform-apply.yml
+        parameters:
+          environment: uat
+          tfStateKey: uat.terraform.tfstate
+          armClientId: $(ARM_CLIENT_ID)
+          armClientSecret: $(ARM_CLIENT_SECRET)
+          armSubscriptionId: $(ARM_SUBSCRIPTION_ID)
+          armTenantId: $(ARM_TENANT_ID)
+          tfStateStorageAccount: $(TF_STATE_STORAGE_ACCOUNT)
+          tfStateResourceGroup: $(TF_STATE_RESOURCE_GROUP)
+
+      - job: DeployAppsUAT
+        displayName: "Deploy all apps to UAT"
+        dependsOn: []
+        steps:
+          - task: AzureWebApp@1
+            displayName: "Deploy Web App to UAT staging slot"
+            inputs:
+              azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+              appType: webAppLinux
+              appName: "app-saas-uat-web"
+              deployToSlotOrASE: true
+              resourceGroupName: "rg-saas-uat"
+              slotName: staging
+              package: "$(Pipeline.Workspace)/dotnet-build/web.zip"
+
+          - task: AzureWebApp@1
+            displayName: "Deploy API to UAT staging slot"
+            inputs:
+              azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+              appType: webAppLinux
+              appName: "app-saas-uat-api"
+              deployToSlotOrASE: true
+              resourceGroupName: "rg-saas-uat"
+              slotName: staging
+              package: "$(Pipeline.Workspace)/dotnet-build/api.zip"
+
+          - script: |
+              echo "Running smoke tests on UAT staging slots..."
+              for APP in web api; do
+                URL="https://app-saas-uat-${APP}-staging.azurewebsites.net/health"
+                STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$URL")
+                if [ "$STATUS" != "200" ]; then
+                  echo "❌ Health check FAILED for $APP: HTTP $STATUS"
+                  exit 1
+                fi
+                echo "✅ $APP health check passed"
+              done
+            displayName: "Smoke test UAT staging slots"
+
+          - task: AzureAppServiceManage@0
+            displayName: "Swap web staging → production (UAT)"
+            inputs:
+              azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+              Action: "Swap Slots"
+              WebAppName: "app-saas-uat-web"
+              ResourceGroupName: "rg-saas-uat"
+              SourceSlot: staging
+              SwapWithProduction: true
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 4: Manual Approval Gate — Demo
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: ApproveDemo
+    displayName: "🔐 Approval Gate — Demo"
+    dependsOn: DeployUAT
+    jobs:
+      - deployment: ApprovalGateDemo
+        displayName: "Awaiting Demo deployment approval"
+        environment: demo
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - script: echo "Demo deployment approved."
+                  displayName: "Approval confirmed"
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 5: Deploy — Demo
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: DeployDemo
+    displayName: "🚀 Deploy — Demo"
+    dependsOn: ApproveDemo
+    variables:
+      - group: saas-platform-demo
+    jobs:
+      - template: ../templates/terraform-apply.yml
+        parameters:
+          environment: demo
+          tfStateKey: demo.terraform.tfstate
+          armClientId: $(ARM_CLIENT_ID)
+          armClientSecret: $(ARM_CLIENT_SECRET)
+          armSubscriptionId: $(ARM_SUBSCRIPTION_ID)
+          armTenantId: $(ARM_TENANT_ID)
+          tfStateStorageAccount: $(TF_STATE_STORAGE_ACCOUNT)
+          tfStateResourceGroup: $(TF_STATE_RESOURCE_GROUP)
+
+      - job: DeployAppsDemo
+        displayName: "Deploy to Demo"
+        steps:
+          - task: AzureWebApp@1
+            inputs:
+              azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+              appType: webAppLinux
+              appName: "app-saas-demo-web"
+              deployToSlotOrASE: true
+              resourceGroupName: "rg-saas-demo"
+              slotName: staging
+              package: "$(Pipeline.Workspace)/dotnet-build/web.zip"
+
+          - task: AzureAppServiceManage@0
+            displayName: "Swap demo staging → production"
+            inputs:
+              azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+              Action: "Swap Slots"
+              WebAppName: "app-saas-demo-web"
+              ResourceGroupName: "rg-saas-demo"
+              SourceSlot: staging
+              SwapWithProduction: true

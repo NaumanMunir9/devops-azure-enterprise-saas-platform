@@ -1,0 +1,130 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Build Pipeline — runs on every PR and push to main/develop
+# Validates Terraform, lints, runs .NET tests, and publishes artifacts
+# ─────────────────────────────────────────────────────────────────────────────
+
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+      - feature/*
+      - hotfix/*
+
+pr:
+  branches:
+    include:
+      - main
+      - develop
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: saas-platform-shared     # Shared non-secret variables
+  - name: TF_VERSION
+    value: "1.7.5"
+  - name: DOTNET_VERSION
+    value: "8.0.x"
+
+stages:
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 1: Terraform Validate + Lint
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: TerraformValidate
+    displayName: "🔍 Terraform — Validate & Lint"
+    jobs:
+      - job: TerraformValidate
+        displayName: "Terraform fmt + validate"
+        steps:
+          - task: TerraformInstaller@1
+            displayName: "Install Terraform $(TF_VERSION)"
+            inputs:
+              terraformVersion: $(TF_VERSION)
+
+          - script: |
+              set -e
+              echo "=== Terraform format check ==="
+              terraform fmt -check -recursive ./terraform
+              echo "=== Terraform validate ==="
+              cd terraform
+              terraform init -backend=false
+              terraform validate
+            displayName: "terraform fmt + validate"
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 2: Security Scanning
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: SecurityScan
+    displayName: "🔒 Security — tfsec + Checkov"
+    dependsOn: TerraformValidate
+    jobs:
+      - job: SecurityScan
+        displayName: "tfsec + Checkov IaC scan"
+        steps:
+          - script: |
+              set -e
+              echo "=== Installing tfsec ==="
+              curl -s https://raw.githubusercontent.com/aquasecurity/tfsec/master/scripts/install_linux.sh | bash
+              echo "=== Running tfsec ==="
+              tfsec ./terraform --soft-fail --format=sarif --out=tfsec.sarif
+            displayName: "Run tfsec"
+
+          - script: |
+              set -e
+              pip install checkov
+              echo "=== Running Checkov ==="
+              checkov -d ./terraform \
+                --framework terraform \
+                --soft-fail \
+                --output sarif \
+                --output-file-path checkov.sarif
+            displayName: "Run Checkov"
+
+          - task: PublishBuildArtifacts@1
+            displayName: "Publish SARIF reports"
+            inputs:
+              PathtoPublish: "."
+              ArtifactName: "security-reports"
+            condition: always()
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 3: .NET Build + Test
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: DotNetBuild
+    displayName: "🔨 .NET — Build & Test"
+    dependsOn: TerraformValidate
+    jobs:
+      - job: DotNetBuildTest
+        displayName: "dotnet build + test"
+        steps:
+          - task: UseDotNet@2
+            displayName: "Install .NET $(DOTNET_VERSION)"
+            inputs:
+              packageType: sdk
+              version: $(DOTNET_VERSION)
+
+          - script: |
+              set -e
+              echo "=== dotnet build ==="
+              dotnet build --configuration Release
+              echo "=== dotnet test ==="
+              dotnet test \
+                --configuration Release \
+                --no-build \
+                --logger "trx;LogFileName=TestResults.trx" \
+                --collect "Code Coverage"
+            displayName: "dotnet build + test"
+
+          - task: PublishTestResults@2
+            displayName: "Publish test results"
+            inputs:
+              testResultsFormat: VSTest
+              testResultsFiles: "**/*.trx"
+            condition: always()
+
+          - task: PublishBuildArtifacts@1
+            displayName: "Publish build artifacts"
+            inputs:
+              PathtoPublish: "$(System.DefaultWorkingDirectory)/publish"
+              ArtifactName: "dotnet-build"

@@ -1,0 +1,163 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Deploy Pipeline — Dev + QA environments
+# Triggered automatically on push to develop branch
+# No manual approval gates (shift-left: developers iterate fast)
+# ─────────────────────────────────────────────────────────────────────────────
+
+trigger:
+  branches:
+    include:
+      - develop
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  - group: saas-platform-shared
+  - group: saas-platform-dev        # Environment-specific secrets (ARM credentials)
+  - name: TF_VERSION
+    value: "1.7.5"
+  - name: DOTNET_VERSION
+    value: "8.0.x"
+
+stages:
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 1: Terraform Plan — Dev
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: TerraformPlanDev
+    displayName: "📋 Terraform Plan — Dev"
+    jobs:
+      - template: ../templates/terraform-plan.yml
+        parameters:
+          environment: dev
+          tfStateKey: dev.terraform.tfstate
+          armClientId: $(ARM_CLIENT_ID)
+          armClientSecret: $(ARM_CLIENT_SECRET)
+          armSubscriptionId: $(ARM_SUBSCRIPTION_ID)
+          armTenantId: $(ARM_TENANT_ID)
+          tfStateStorageAccount: $(TF_STATE_STORAGE_ACCOUNT)
+          tfStateResourceGroup: $(TF_STATE_RESOURCE_GROUP)
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 2: Terraform Apply — Dev
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: TerraformApplyDev
+    displayName: "✅ Terraform Apply — Dev"
+    dependsOn: TerraformPlanDev
+    jobs:
+      - template: ../templates/terraform-apply.yml
+        parameters:
+          environment: dev
+          tfStateKey: dev.terraform.tfstate
+          armClientId: $(ARM_CLIENT_ID)
+          armClientSecret: $(ARM_CLIENT_SECRET)
+          armSubscriptionId: $(ARM_SUBSCRIPTION_ID)
+          armTenantId: $(ARM_TENANT_ID)
+          tfStateStorageAccount: $(TF_STATE_STORAGE_ACCOUNT)
+          tfStateResourceGroup: $(TF_STATE_RESOURCE_GROUP)
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 3: Deploy App Services — Dev
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: DeployAppDev
+    displayName: "🚀 Deploy Apps — Dev"
+    dependsOn: TerraformApplyDev
+    variables:
+      - group: saas-platform-dev
+    jobs:
+      - deployment: DeployWebApp
+        displayName: "Deploy Web App to Dev"
+        environment: dev
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureWebApp@1
+                  displayName: "Deploy to staging slot"
+                  inputs:
+                    azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+                    appType: webAppLinux
+                    appName: "app-saas-dev-web"
+                    deployToSlotOrASE: true
+                    resourceGroupName: "rg-saas-dev"
+                    slotName: staging
+                    package: "$(Pipeline.Workspace)/dotnet-build/web.zip"
+
+                - task: AzureAppServiceManage@0
+                  displayName: "Smoke test staging slot"
+                  inputs:
+                    azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+                    Action: "Start Azure App Service"
+                    WebAppName: "app-saas-dev-web"
+                    SpecifySlotOrASE: true
+                    ResourceGroupName: "rg-saas-dev"
+                    Slot: staging
+
+                - script: |
+                    STAGING_URL="https://app-saas-dev-web-staging.azurewebsites.net/health"
+                    echo "Smoke testing: $STAGING_URL"
+                    for i in {1..10}; do
+                      STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$STAGING_URL")
+                      if [ "$STATUS" == "200" ]; then
+                        echo "✅ Health check passed (attempt $i)"
+                        exit 0
+                      fi
+                      echo "Attempt $i: HTTP $STATUS — retrying in 10s..."
+                      sleep 10
+                    done
+                    echo "❌ Health check failed after 10 attempts"
+                    exit 1
+                  displayName: "Smoke test staging slot"
+
+                - task: AzureAppServiceManage@0
+                  displayName: "Swap staging → production"
+                  inputs:
+                    azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+                    Action: "Swap Slots"
+                    WebAppName: "app-saas-dev-web"
+                    ResourceGroupName: "rg-saas-dev"
+                    SourceSlot: staging
+                    SwapWithProduction: true
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # STAGE 4: Terraform Plan + Apply — QA (auto-follows dev)
+  # ─────────────────────────────────────────────────────────────────────────
+  - stage: TerraformApplyQA
+    displayName: "✅ Terraform Apply — QA"
+    dependsOn: DeployAppDev
+    variables:
+      - group: saas-platform-qa
+    jobs:
+      - template: ../templates/terraform-apply.yml
+        parameters:
+          environment: qa
+          tfStateKey: qa.terraform.tfstate
+          armClientId: $(ARM_CLIENT_ID)
+          armClientSecret: $(ARM_CLIENT_SECRET)
+          armSubscriptionId: $(ARM_SUBSCRIPTION_ID)
+          armTenantId: $(ARM_TENANT_ID)
+          tfStateStorageAccount: $(TF_STATE_STORAGE_ACCOUNT)
+          tfStateResourceGroup: $(TF_STATE_RESOURCE_GROUP)
+
+  - stage: DeployAppQA
+    displayName: "🚀 Deploy Apps — QA"
+    dependsOn: TerraformApplyQA
+    variables:
+      - group: saas-platform-qa
+    jobs:
+      - deployment: DeployQA
+        displayName: "Deploy all apps to QA"
+        environment: qa
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureWebApp@1
+                  inputs:
+                    azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+                    appType: webAppLinux
+                    appName: "app-saas-qa-api"
+                    deployToSlotOrASE: true
+                    resourceGroupName: "rg-saas-qa"
+                    slotName: staging
+                    package: "$(Pipeline.Workspace)/dotnet-build/api.zip"
